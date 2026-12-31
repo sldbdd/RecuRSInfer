@@ -1,0 +1,61 @@
+name: CI (offline, no NPU)
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  offline-gate:
+    name: Python ${{ matrix.python-version }} / unit tests + scope + report
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # 3.12 matches the documented Ascend 910B3 environment in docs/RUNNING.md.
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Compile check
+        run: python -m compileall -q recursinfer tests tools
+
+      - name: Unit tests (unittest, no vLLM/NPU required)
+        run: python -m unittest discover -s tests -v
+
+      - name: Module ownership check (docs/TEAM.md vs repository files)
+        run: python tools/scope.py --check
+
+      - name: Offline report smoke test
+        run: |
+          python -m recursinfer
+          python -m recursinfer --memory examples/experience.json
+          test -s runs/recursinfer-report.html
+          git diff --exit-code -- examples/ docs/
+
+      - name: Upload offline report
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: recursinfer-offline-report
+          path: runs/recursinfer-report.html
+          if-no-files-found: error
