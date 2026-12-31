@@ -1,0 +1,167 @@
+name: NPU E2E (Ascend 910B)
+
+on:
+  # Runs trusted code on main only. Do NOT run fork PRs on a self-hosted NPU runner.
+  schedule:
+    - cron: "0 18 * * *" # 02:00 CST next day
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Absolute path to the local model directory on the runner (empty = runner env RSI_MODEL_PATH)"
+        required: false
+        default: ""
+      devices:
+        description: "ASCEND_RT_VISIBLE_DEVICES"
+        required: false
+        default: "0,1"
+      port:
+        description: "First of two consecutive ports"
+        required: false
+        default: "18861"
+      rounds:
+        description: "Training batches per arm (4..32, multiple of 4)"
+        required: false
+        default: "8"
+      test_batches:
+        description: "Independent test batches (4..32, multiple of 4)"
+        required: false
+        default: "12"
+      episode:
+        description: "Fixed episode number; leave empty to pick an unused one automatically"
+        required: false
+        default: ""
+      use_incumbent:
+        description: "Also replay examples/locked.json as the incumbent arm"
+        type: boolean
+        required: false
+        default: true
+      tolerance:
+        description: "Max allowed throughput regression vs native (0.05 = 5%)"
+        required: false
+        default: "0.05"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: npu-e2e-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  hardware-acceptance:
+    name: Paired replay + holdout verification on Ascend
+    runs-on: [self-hosted, ascend910b3]
+    # Configure "Required reviewers" on this environment in Settings > Environments.
+    environment: npu-910b
+    timeout-minutes: 240
+    env:
+      MODEL: ${{ inputs.model }}
+      DEVICES: ${{ inputs.devices || '0,1' }}
+      PORT: ${{ inputs.port || '18861' }}
+      ROUNDS: ${{ inputs.rounds || '8' }}
+      TEST_BATCHES: ${{ inputs.test_batches || '12' }}
+      EPISODE: ${{ inputs.episode || '' }}
+      USE_INCUMBENT: ${{ inputs.use_incumbent }}
+      TOLERANCE: ${{ inputs.tolerance || '0.05' }}
+      PYTHONPATH: ${{ github.workspace }}
+      HF_HUB_OFFLINE: "1"
+      VLLM_NO_USAGE_STATS: "1"
+      DO_NOT_TRACK: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Preflight (CANN / vLLM / model / ports)
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Python: $(python -V 2>&1) at $(command -v python)"
+          echo "numpy: $(python -c 'import numpy; print(numpy.__version__)')"
+          npu-smi info
+          found_cann=0
+          for info in "/usr/local/Ascend/ascend-toolkit/latest/$(uname -m)-linux/ascend_toolkit_install.info" \
+                      "/usr/local/Ascend/cann/$(uname -m)-linux/ascend_toolkit_install.info"; do
+            if [ -f "$info" ]; then grep -E '^(package_name|version)=' "$info" || true; found_cann=1; fi
+          done
+          if [ "$found_cann" = 0 ]; then echo "CANN install info not found under /usr/local/Ascend"; fi
+          python -c "import torch, torch_npu, vllm; print('torch', torch.__version__, 'torch_npu', torch_npu.__version__, 'vllm', vllm.__version__)"
+          model="${MODEL:-${RSI_MODEL_PATH:-}}"
+          : "${model:?Set the model input or RSI_MODEL_PATH on the runner}"
+          echo "MODEL=$model" >> "$GITHUB_ENV"
+          test -f "$model/config.json"
+          python -m pip install -r requirements.txt
+          if command -v ss >/dev/null 2>&1; then ss -ltn "( sport = :$PORT or sport = :$((PORT + 1)) )"; fi
+
+      - name: Prepare isolated run directory and episode
+        id: setup
+        shell: bash
+        run: |
+          set -euo pipefail
+          runs="runs/ci/${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          mkdir -p "$runs"
+          cp examples/experience.json "$runs/experience.json"
+          ep="${EPISODE:-$(python .github/scripts/pick_fresh_episode.py --memory "$runs/experience.json" --start $((GITHUB_RUN_NUMBER % 100000)))}"
+          echo "RUNS=$runs" >> "$GITHUB_ENV"
+          echo "MEMORY=$runs/experience.json" >> "$GITHUB_ENV"
+          echo "EPISODE=$ep" >> "$GITHUB_ENV"
+          echo "runs=$runs" >> "$GITHUB_OUTPUT"
+          echo "episode=$ep" >> "$GITHUB_OUTPUT"
+          echo "Isolated run: $runs (episode $ep)"
+
+      - name: Paired replay (native vLLM vs RSI + independent holdout)
+        shell: bash
+        run: |
+          set -euo pipefail
+          args=(
+            --model "$MODEL" --devices "$DEVICES" --port "$PORT"
+            --runs "$RUNS/evaluation" --episode "$EPISODE"
+            --rounds "$ROUNDS" --test-batches "$TEST_BATCHES"
+            --memory "$MEMORY"
+          )
+          if [ "${USE_INCUMBENT:-true}" = "true" ]; then
+            args+=(--incumbent examples/locked.json)
+          fi
+          python -m recursinfer.experience_run "${args[@]}" 2>&1 | tee "$RUNS/experience_run.log"
+
+      - name: Offline re-verification and report
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m recursinfer --summary "$RUNS/evaluation/verified.json" \
+            --prior "$RUNS/evaluation/prior.json" \
+            --output "$RUNS/recursinfer-report.html"
+          python -m recursinfer.experience_verify --runs "$RUNS/evaluation"
+
+      - name: Correctness and performance gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          python .github/scripts/check_npu_report.py \
+            --report "$RUNS/evaluation/verified.json" \
+            --tolerance "$TOLERANCE"
+
+      - name: Upload NPU artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: npu-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ steps.setup.outputs.runs }}/recursinfer-report.html
+            ${{ steps.setup.outputs.runs }}/experience_run.log
+            ${{ steps.setup.outputs.runs }}/evaluation/verified.json
+            ${{ steps.setup.outputs.runs }}/evaluation/plan.json
+            ${{ steps.setup.outputs.runs }}/evaluation/prior.json
+            ${{ steps.setup.outputs.runs }}/evaluation/joint/locked.json
+            ${{ steps.setup.outputs.runs }}/evaluation/joint/next.json
+          if-no-files-found: warn
+
+      - name: Cleanup workspace
+        if: always()
+        shell: bash
+        run: |
+          # Remove stale isolated runs (keep current one on failure for debugging).
+          if [ -d runs/ci ]; then
+            find runs/ci -mindepth 1 -maxdepth 1 -type d -mtime +7 -exec rm -rf {} +
+          fi
+          if [ -n "${RUNS:-}" ] && [ "$JOB_STATUS" = "success" ]; then rm -rf "$RUNS"; fi
+        env:
+          JOB_STATUS: ${{ job.status }}

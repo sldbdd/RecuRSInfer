@@ -1,0 +1,71 @@
+name: CD (offline report & source release)
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    name: Build reproducible report and publish release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: Install dependencies and verify baseline
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+          python -m unittest discover -s tests
+          python tools/scope.py --check
+
+      - name: Generate offline report
+        run: |
+          python -m recursinfer
+          test -s runs/recursinfer-report.html
+
+      - name: Package source archive with checksum
+        id: package
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME:-manual}"
+          archive="recursinfer-${tag}.tar.gz"
+          filename="recursinfer-offline-report-${tag}.html"
+          cp runs/recursinfer-report.html "$filename"
+          tar --exclude='./.git' --exclude='./runs' --exclude='./__pycache__' \
+              --exclude='*.pyc' -czf "$archive" .
+          sha256sum "$archive" "$filename" > SHA256SUMS.txt
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          echo "report=$filename" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: |
+            ${{ steps.package.outputs.archive }}
+            ${{ steps.package.outputs.report }}
+            SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create / update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "${{ steps.package.outputs.archive }}" \
+            "${{ steps.package.outputs.report }}" \
+            SHA256SUMS.txt \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes
