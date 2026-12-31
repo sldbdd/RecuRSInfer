@@ -42,8 +42,14 @@ jobs:
           archive="recursinfer-${tag}.tar.gz"
           filename="recursinfer-offline-report-${tag}.html"
           cp runs/recursinfer-report.html "$filename"
+          stage="${RUNNER_TEMP:-/tmp}/release-stage"
+          rm -rf "$stage" && mkdir -p "$stage"
+          # Write outside the tree first: tar would otherwise see its own output change
+          # while archiving "." and exit 1 ("file changed as we read it").
           tar --exclude='./.git' --exclude='./runs' --exclude='./__pycache__' \
-              --exclude='*.pyc' -czf "$archive" .
+              --exclude='*.pyc' --exclude="./${archive}" --exclude="./${filename}" \
+              -czf "${stage}/${archive}" .
+          mv "${stage}/${archive}" "$archive"
           sha256sum "$archive" "$filename" > SHA256SUMS.txt
           echo "archive=$archive" >> "$GITHUB_OUTPUT"
           echo "report=$filename" >> "$GITHUB_OUTPUT"
